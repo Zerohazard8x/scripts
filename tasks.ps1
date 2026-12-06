@@ -306,7 +306,7 @@ function Parse-PnpUtilBlocks {
 
 		foreach ($label in $Map.Keys) {
 			if ($line -match "^\s*$([regex]::Escape($label))\s*:\s*(.+)$") {
-				$value = $matches[2].Trim()
+				$value = $matches[1].Trim()
 
 				if ($label -in 'Instance ID', 'Published Name', 'Driver Name') {
 					$value = $value.ToLowerInvariant()
@@ -1814,7 +1814,7 @@ $DO_REMOVE_DRIVERS = Prompt-YesNoDefaultN -Message "Remove disconnected devices 
 if ($DO_REMOVE_DRIVERS) {
 	Write-Host "Enumerating disconnected devices and driver packages..."
 	$devices = Parse-PnpUtilBlocks `
-		-Lines (pnputil /enum-devices /disconnected /drivers) `
+		-Lines (pnputil /enum-devices /disconnected) `
 		-RequiredKey InstanceId `
 		-Map @{
 		'Instance ID'        = 'InstanceId'
@@ -1838,24 +1838,25 @@ if ($DO_REMOVE_DRIVERS) {
 
 	if (-not $devices) {
 		Write-Host "No disconnected devices found."
-	}
-	else {
+	} else {
 		foreach ($device in $devices) {
 			Write-Host "`nRemoving device: $($device.Description)"
 			pnputil /remove-device "$($device.InstanceId)"
 
+			if ($LASTEXITCODE -or !$device.DriverName) { continue }
 			$driver = $driverByInf[$device.DriverName]
 
 			# Protect only the canonical Microsoft provider string; other providers remain eligible for package deletion.
-			if ($driver -and $driver.ProviderName -notmatch '^\s*Microsoft\s*$') {
+			if ($driver -and $driver.ProviderName -and $driver.ProviderName -notmatch '^\s*Microsoft\s*$') {
 				Write-Host "Deleting driver package: $($device.DriverName)"
-				pnputil /delete-driver "$($device.DriverName)" /uninstall
+				pnputil /delete-driver "$($device.DriverName)"
 			}
 			elseif ($device.DriverName) {
 				Write-Host "Keeping driver package: $($device.DriverName)"
 			}
 		}
 	}
+
 }
 else {
 	Write-Host "Skipping disconnected device and driver removal."
