@@ -163,6 +163,8 @@ if not errorlevel 1 (
 @REM powercfg -setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR PERFEPP 0
 @REM powercfg -setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PERFEPP1 0
 @REM powercfg -setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR PERFEPP1 0
+@REM powercfg -setacvalueindex SCHEME_CURRENT SUB_PROCESSOR PERFBOOSTMODE 2
+@REM powercfg -setdcvalueindex SCHEME_CURRENT SUB_PROCESSOR PERFBOOSTMODE 2
 @REM powercfg -setactive SCHEME_CURRENT
 
 if /I "%COMMON_ADMIN_STAGE%"=="powershell" (endlocal & exit /b %errorlevel%)
