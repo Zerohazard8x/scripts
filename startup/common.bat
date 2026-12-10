@@ -10,8 +10,6 @@ if /I "%~1"=="--wait-for-idle" (
     exit /b !errorlevel!
 )
 call :Status "launching startup applications"
-if not defined downloadDir set "downloadDir=%USERPROFILE%\Downloads"
-if not exist "%downloadDir%" mkdir "%downloadDir%"
 
 @REM Resolve winget before elevation because the Administrator Protection environment can expose a different user-local PATH.
 if not defined STARTUP_WINGET_EXE for /f "delims=" %%I in ('where winget 2^>nul') do if not defined STARTUP_WINGET_EXE set "STARTUP_WINGET_EXE=%%I"
@@ -24,10 +22,9 @@ if /I "%COMMON_ADMIN_STAGE%"=="powershell" goto ADMIN_POWERSHELL_REPAIR
 if /I "%COMMON_ADMIN_STAGE%"=="services" goto ADMIN_SERVICE_TWEAKS
 
 @REM minescule mouse
-@REM Marker used by downloader.bat to verify that it fetched the expected script.
-@REM Stable validation marker; keep the spelling synchronized with downloader.bat.
+@REM Validation marker for older launchers.
 
-@REM Ask before downloading and running PowerShell maintenance; Y is selected after five seconds.
+@REM Ask before running PowerShell maintenance; Y is selected after five seconds.
 @REM cls
 choice /C YN /N /D Y /T 5 /M "Powershell n Repair? (Y/N)"
 @REM CHOICE can return 255 when Task Scheduler supplies no console input; treat that as the documented default.
@@ -46,7 +43,7 @@ if not "%rc%"=="0" (
 goto NOPSHELL
 
 :ADMIN_POWERSHELL_REPAIR
-call :Status "downloading maintenance scripts"
+call :Status "preparing PowerShell maintenance"
 call :WaitForIdle
 @REM ==============================
 @REM Disabled DNS-over-HTTPS netsh commands retained beside the PowerShell network configuration they complement.
@@ -60,82 +57,18 @@ call :WaitForIdle
 @REM netsh dns add encryption server=2606:4700:4700::1112 dohtemplate=https://security.cloudflare-dns.com/dns-query autoupgrade=yes udpfallback=no
 @REM netsh dns add encryption server=2606:4700:4700::1002 dohtemplate=https://security.cloudflare-dns.com/dns-query autoupgrade=yes udpfallback=no
 
-@REM Guard the download-and-run block because execution-policy and script invocation require PowerShell.
-where powershell >nul 2>&1
-if not errorlevel 1 (
-	@REM Enter the script directory before staging work.
-	cd /d "%~dp0"
-	
-	@REM Set a process-scoped bypass only; this avoids changing the machine or user execution policy.
-	powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
-	"Write-Host 'ExecutionPolicy set to Bypass'"
-	
-	@REM Delete the old staged task script so the subsequent existence check refers to the fresh download.
-	if exist "%downloadDir%\tasks.ps1" del /q /f "%downloadDir%\tasks.ps1" 2>nul
-	if exist "%downloadDir%\import.ps1" del /q /f "%downloadDir%\import.ps1" 2>nul
-	
-	@REM Download tasks.ps1 into the shared staging directory
-	@REM preferring curl when present.
-	where curl >nul 2>&1
-	if not errorlevel 1 (
-		@REM curl -L -o "%downloadDir%\tasks.ps1" "https://raw.githubusercontent.com/Zerohazard8x/scripts/main/tasks.ps1"
-		curl -L -o "%downloadDir%\tasks.ps1" "https://codeberg.org/Zerohazard8x/scripts/raw/branch/main/tasks.ps1"
-	)
-	@REM else if exist "%ProgramFiles%\Unix\wget.exe" (
-	@REM 	@REM "%ProgramFiles%\Unix\wget.exe" -O tasks.ps1 "https://raw.githubusercontent.com/Zerohazard8x/scripts/main/tasks.ps1"
-	@REM 	"%ProgramFiles%\Unix\wget.exe" -O tasks.ps1 "https://codeberg.org/Zerohazard8x/scripts/raw/branch/main/tasks.ps1"
-	@REM )
-	
-	@REM Download the optional public import script separately because its source and execution are independent.
-	where curl >nul 2>&1
-	if not errorlevel 1 (
-		@REM curl -L -o "%downloadDir%\import.ps1" "https://raw.githubusercontent.com/ _ "
-		curl -L -o "%downloadDir%\import.ps1" "https://codeberg.org/Zerohazard8x/scripts/raw/branch/main/wifi/import.ps1"
-	)
-	
-	@REM Execute tasks.ps1 only after a successful download left a file at the expected path.
-	if exist "%downloadDir%\tasks.ps1" (
-		call :Status "PowerShell maintenance"
-		powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%downloadDir%\tasks.ps1"
-		if errorlevel 1 echo PowerShell maintenance reported an error; continuing unattended startup.
-		) else (
-		echo Skipping PowerShell maintenance: tasks.ps1 was not downloaded.
-	)
-	
-	@REM Run the optional public import after the main tasks so it can layer additional settings.
-	choice /C YN /N /D N /T 5 /M "Run public WiFi import? (Y/N)"
-	if errorlevel 2 (
-		echo Skipping public WiFi import.
-		) else (
-		if exist "%downloadDir%\import.ps1" (
-			call :Status "WiFi import"
-			call :WaitForIdle
-			powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%downloadDir%\import.ps1"
-			) else (
-			echo Skipping public WiFi import: import.ps1 was not downloaded.
-		)
-	)
-	
-	@REM Run the locally staged private import last so private overrides take precedence.
-	choice /C YN /N /D N /T 5 /M "Run private WiFi import? (Y/N)"
-	if errorlevel 2 (
-		echo Skipping private WiFi import.
-		) else (
-		if exist "%downloadDir%\import_private.ps1" (
-			call :Status "private WiFi import"
-			call :WaitForIdle
-			powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%downloadDir%\import_private.ps1"
-			) else (
-			echo Skipping private WiFi import: import_private.ps1 was not found.
-		)
-	)
-	
-	@REM Restore the process policy before leaving the maintenance block.
-	powershell.exe -NoProfile -Command "Write-Host 'ExecutionPolicy restored'"
-	) else (
+where powershell.exe >nul 2>&1
+if errorlevel 1 (
 	wuauclt /detectnow
 	wuauclt /updatenow
 	control update 2>nul
+) else if exist "%~dp0tasks.ps1" (
+	@REM For a scheduled run, use the verified scripts beside this copy of common.bat.
+	@REM This path survives elevation even if the child uses a different TEMP directory.
+	call :RunPowerShellMaintenance "%~dp0."
+) else (
+	call :RunStandaloneMaintenance "%~dp0."
+	if errorlevel 1 echo Could not prepare PowerShell maintenance.
 )
 
 @REM ==============================
@@ -229,6 +162,72 @@ endlocal
 exit /b 0
 @REM cmd /k
 @REM exit /b %errorlevel%
+
+:RunStandaloneMaintenance
+setlocal DisableDelayedExpansion
+set "launcherDirectory=%~1"
+@REM Use a launcher that supports syncing just the maintenance scripts.
+set "maintenanceLauncher=%launcherDirectory%\downloader.bat"
+findstr /X /L /C:":SyncMaintenanceOnly" "%maintenanceLauncher%" >nul 2>&1
+if errorlevel 1 (
+	set "maintenanceLauncher=%launcherDirectory%\downloader_lite.bat"
+	findstr /X /L /C:":SyncMaintenanceOnly" "%launcherDirectory%\downloader_lite.bat" >nul 2>&1
+	if errorlevel 1 (
+		call :RunPowerShellMaintenance "%launcherDirectory%"
+		endlocal & exit /b 0
+	)
+)
+if not defined TEMP (endlocal & exit /b 1)
+set "maintenanceDir=%TEMP%\Zerohazard8x-scripts\run-%RANDOM%-%RANDOM%-%RANDOM%"
+mkdir "%maintenanceDir%" || (endlocal & exit /b 1)
+call "%maintenanceLauncher%" --sync-maintenance "%maintenanceDir%"
+if not errorlevel 1 call :RunPowerShellMaintenance "%maintenanceDir%"
+set "rc=%errorlevel%"
+rmdir /s /q "%maintenanceDir%"
+endlocal & exit /b %rc%
+
+:RunPowerShellMaintenance
+setlocal DisableDelayedExpansion
+set "maintenanceDir=%~1"
+pushd "%maintenanceDir%" || (endlocal & exit /b 1)
+if exist "%maintenanceDir%\tasks.ps1" (
+	call :Status "PowerShell maintenance"
+	powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%maintenanceDir%\tasks.ps1"
+	if errorlevel 1 echo PowerShell maintenance reported an error; continuing unattended startup.
+) else (
+	echo Skipping PowerShell maintenance: tasks.ps1 was not staged.
+)
+
+@REM Run the optional public import after the main tasks so it can layer additional settings.
+choice /C YN /N /D N /T 5 /M "Run public WiFi import? (Y/N)"
+if errorlevel 2 (
+	echo Skipping public WiFi import.
+) else (
+	if exist "%maintenanceDir%\import.ps1" (
+		call :Status "WiFi import"
+		call :WaitForIdle
+		powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%maintenanceDir%\import.ps1"
+	) else (
+		echo Skipping public WiFi import: import.ps1 was not staged.
+	)
+)
+
+@REM Run the locally staged private import last so private overrides take precedence.
+choice /C YN /N /D N /T 5 /M "Run private WiFi import? (Y/N)"
+if errorlevel 2 (
+	echo Skipping private WiFi import.
+) else (
+	if exist "%maintenanceDir%\import_private.ps1" (
+		call :Status "private WiFi import"
+		call :WaitForIdle
+		powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%maintenanceDir%\import_private.ps1"
+	) else (
+		echo Skipping private WiFi import: import_private.ps1 was not found.
+	)
+)
+
+popd
+endlocal & exit /b 0
 
 @REM Check CPU, average physical-disk queue length, and average disk transfer time in the same sampling loop.
 @REM Raw disk samples preserve fractional queue length and subsecond transfer times.

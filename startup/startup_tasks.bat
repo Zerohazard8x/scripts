@@ -22,12 +22,8 @@ if /I "%~1"=="--admin-programs" set "STARTUP_ADMIN_STAGE=programs"
 if /I "%STARTUP_ADMIN_STAGE%"=="python" goto ADMIN_PYTHON_TASKS
 if /I "%STARTUP_ADMIN_STAGE%"=="programs" goto ADMIN_PROGRAM_TASKS
 
-if not defined downloadDir set "downloadDir=%USERPROFILE%\Downloads"
-if not exist "%downloadDir%" mkdir "%downloadDir%"
-
 @REM minescule mouse
-@REM Marker used by downloader.bat to verify that it fetched the expected script.
-@REM Stable validation marker; keep the spelling synchronized with downloader.bat.
+@REM Validation marker for older launchers.
 
 @REM Use one extra loopback ping as a broadly available delay of roughly one second.
 ping 127.0.0.1 -n 2 >nul
@@ -204,7 +200,7 @@ call :Status "common startup tasks"
 if exist "%~dp0common.bat" (
     @REM Disabled low-priority launch retained near the call site it would replace.
     @REM It remains disabled because START /WAIT through cmd.exe opens another console window.
-    @REM start "" /wait /low /min cmd /c "%downloadDir%\common.bat"
+    @REM start "" /wait /low /min cmd /c "%~dp0common.bat"
 
     call "%~dp0common.bat"
     set "rc=!errorlevel!"
