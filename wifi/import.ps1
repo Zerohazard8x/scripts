@@ -10,20 +10,6 @@ function Add-WifiNetwork {
         [string]$Password
     )
 
-    # Resolve %USERPROFILE%\Downloads
-    $downloads = Join-Path $env:USERPROFILE "Downloads"
-    if (-not (Test-Path $downloads)) {
-        New-Item -ItemType Directory -Path $downloads | Out-Null
-    }
-
-    # Make SSID filesystem-safe for the XML filename
-    $invalidChars = [IO.Path]::GetInvalidFileNameChars()
-    $safeSsidForFile = ($Ssid.ToCharArray() | ForEach-Object {
-        if ($invalidChars -contains $_) { '_' } else { $_ }
-    }) -join ''
-
-    $xmlPath = Join-Path $downloads "Wi-Fi-$safeSsidForFile.xml"
-
     # Escape SSID/password for XML element content
     $escapedSsid = [System.Security.SecurityElement]::Escape($Ssid)
     $escapedPwd  = [System.Security.SecurityElement]::Escape($Password)
@@ -84,15 +70,15 @@ $securityBlock
 </WLANProfile>
 "@
 
-    # Write, import, then always delete the XML
-    $xml | Out-File -FilePath $xmlPath -Encoding UTF8 -Force
-
+    # Use a unique temporary XML file so concurrent imports never overwrite each other.
+    $xmlPath = Join-Path $env:TEMP ("Wi-Fi-{0}.xml" -f [guid]::NewGuid())
     try {
+        $xml | Out-File -LiteralPath $xmlPath -Encoding UTF8 -ErrorAction Stop
         netsh wlan add profile filename="$xmlPath"
     }
     finally {
-        if (Test-Path $xmlPath) {
-            Remove-Item -Path $xmlPath -Force
+        if (Test-Path -LiteralPath $xmlPath) {
+            Remove-Item -LiteralPath $xmlPath -Force
         }
     }
 }

@@ -1,104 +1,197 @@
 @echo off
-@REM Disabled low-priority self-relaunch; keeping it here documents the intended wrapper without opening another console.
-@REM if /I not "%SCRIPT_LOWPRIO%"=="1" (
-@REM     set "SCRIPT_LOWPRIO=1"
-@REM     start "" /b /wait /low /min cmd /c ""%~f0" %*"
-@REM     exit %errorlevel%
-@REM )
-setlocal EnableExtensions
+setlocal EnableExtensions DisableDelayedExpansion
 
-@REM Use the user Downloads directory as a writable staging area shared by each script in the chain.
-call :Status "preparing downloads"
-set "downloadDir=%USERPROFILE%\Downloads"
-if not exist "%downloadDir%" mkdir "%downloadDir%"
-
-@REM set "github=https://raw.githubusercontent.com/Zerohazard8x/scripts/main/startup"
-set "github=https://codeberg.org/Zerohazard8x/scripts/raw/branch/main/startup"
-
-@REM Delete stale staged copies so marker validation applies only to the newly downloaded files.
-if exist "%downloadDir%\common.bat" del /q /f "%downloadDir%\common.bat"
-if exist "%downloadDir%\startup_tasks.bat" del /q /f "%downloadDir%\startup_tasks.bat"
-
-@REM Copy the optional private import beside the downloaded scripts because common.bat resolves it from the staging directory.
-if exist "import_private.ps1" (
-    copy .\import_private.ps1 "%downloadDir%\import_private.ps1"
+if not defined TEMP (
+    echo TEMP is undefined. Startup tasks cannot continue.
+    endlocal & exit /b 1
 )
 
-@REM Fetch common.bat first because startup_tasks.bat calls it later; :Download selects the first available downloader.
-call :Status "downloading common.bat"
-call :Download common.bat
+set "STARTUP_SYNC_SOURCE=%~f0"
+set "startupScript="
+if /I "%~1"=="--sync-maintenance" goto :SyncMaintenanceOnly
+set "startupScript=startup_tasks.bat"
 
-@REM Require both marker strings before continuing, which rejects missing, empty, or unrelated downloads.
-if exist "%downloadDir%\common.bat" (
-    findstr /C:"minescule" /C:"mouse" "%downloadDir%\common.bat" >nul 2>&1
+@REM Keep this run's scripts and private import separate from the shared public cache.
+set "downloadDir=%TEMP%\Zerohazard8x-scripts\run-%RANDOM%-%RANDOM%-%RANDOM%"
+mkdir "%downloadDir%" || (endlocal & exit /b 1)
+
+call :Status "checking startup scripts"
+call :SyncScripts
+if errorlevel 1 (
+    echo Startup script synchronization failed.
+    set "rc=1"
+    goto :cleanup
+)
+
+@REM Use the verified common script's idle check before running the remaining tasks.
+if /I not "%SCRIPT_STARTUP_IDLE_DONE%"=="1" (
+    findstr /X /L /C:":WaitForIdle" "%downloadDir%\common.bat" >nul 2>&1
     if not errorlevel 1 (
-        @REM Gate startup once per inherited environment using the same check as the later task stages.
-        if /I not "%SCRIPT_STARTUP_IDLE_DONE%"=="1" (
-            findstr /X /L /C:":WaitForIdle" "%downloadDir%\common.bat" >nul 2>&1
-            if not errorlevel 1 (
-                call "%downloadDir%\common.bat" --wait-for-idle --allow-cancel
-                if errorlevel 2 goto :cancelled
-            )
-            set "SCRIPT_STARTUP_IDLE_DONE=1"
-        )
-
-        @REM Fetch the next script only after common.bat passes validation.
-        call :Status "downloading startup_tasks.bat"
-        call :Download startup_tasks.bat
-        
-        @REM Validate the second staged script before CALL transfers control while retaining this batch context.
-        findstr /C:"minescule" /C:"mouse" "%downloadDir%\startup_tasks.bat" >nul 2>&1
-        if not errorlevel 1 (
-            call :Status "running startup_tasks.bat"
-            call "%downloadDir%\startup_tasks.bat"
-            set "rc=%errorlevel%"
-            goto :cleanup
-        )
+        call "%downloadDir%\common.bat" --wait-for-idle --allow-cancel
+        if errorlevel 2 goto :cancelled
     )
+    set "SCRIPT_STARTUP_IDLE_DONE=1"
 )
 
-echo Download or validation failed; startup tasks cannot continue.
-
-@REM Use a nonzero default result when either download or marker check failed.
-set "rc=1"
+call :Status "running %startupScript%"
+call "%downloadDir%\%startupScript%"
+set "rc=%errorlevel%"
 goto :cleanup
 
 :cancelled
 echo Startup tasks cancelled.
 set "rc=0"
 
-@REM Centralize cleanup so every success and failure path removes staged scripts before returning.
 :cleanup
-call :Status "cleaning up"
-@REM Remove every staged public or private script on both success and failure.
-del /q /f "%downloadDir%\common.bat" 2>nul
-del /q /f "%downloadDir%\startup_tasks.bat" 2>nul
-del /q /f "%downloadDir%\tasks.ps1" 2>nul
-del /q /f "%downloadDir%\import.ps1" 2>nul
-del /q /f "%downloadDir%\import_private.ps1" 2>nul
+call :Status "cleaning up this run"
+rmdir /s /q "%downloadDir%"
 if not "%rc%"=="0" pause
 endlocal & exit /b %rc%
-
-@REM Download the named file using curl, wget, or aria2c in that order; %~1 removes any surrounding quotes.
-:Download
-where curl >nul 2>&1
-if not errorlevel 1 (
-    curl -f --remote-time -C - -L --output-dir "%downloadDir%" -O "%github%/%~1"
-    ) else (
-    where wget >nul 2>&1
-    if not errorlevel 1 (
-        wget -c --timestamping -O "%downloadDir%%~1" "%github%/%~1"
-        ) else (
-        where aria2c >nul 2>&1
-        if not errorlevel 1 (
-            aria2c -R --allow-overwrite=true -d "%downloadDir%" -o "%~1" "%github%/%~1"
-        ) else echo No supported downloader found for %~1.
-    )
-)
-exit /b
 
 :Status
 title Now running: %~1
 echo.
 echo === Now running: %~1 ===
 exit /b 0
+
+:SyncMaintenanceOnly
+@REM common.bat uses this entry point when run directly from the checkout.
+set "downloadDir=%~2"
+if not defined downloadDir (endlocal & exit /b 1)
+call :SyncScripts
+endlocal & exit /b %errorlevel%
+
+:SyncScripts
+@REM Run the PowerShell at the end of this launcher in memory.
+set "STARTUP_SYNC_DESTINATION=%downloadDir%"
+set "STARTUP_SYNC_ENTRY=%startupScript%"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
+    "$ErrorActionPreference = 'Stop';" ^
+    "$parts = [IO.File]::ReadAllText($env:STARTUP_SYNC_SOURCE) -split '(?m)^# Embedded startup synchronization\r?$', 2;" ^
+    "if ($parts.Count -ne 2) { throw 'Embedded startup synchronization code was not found.' };" ^
+    "$syncArgs = @{ Destination = $env:STARTUP_SYNC_DESTINATION; LauncherDirectory = [IO.Path]::GetDirectoryName($env:STARTUP_SYNC_SOURCE) };" ^
+    "if ($env:STARTUP_SYNC_ENTRY) { $syncArgs.StartupScript = $env:STARTUP_SYNC_ENTRY };" ^
+    "& ([scriptblock]::Create($parts[1])) @syncArgs"
+exit /b %errorlevel%
+
+# Embedded startup synchronization
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)] [string]$Destination,
+    [Parameter(Mandatory)] [string]$LauncherDirectory,
+    [ValidateSet('startup_tasks.bat', 'startup_tasks_lite.bat')] [string]$StartupScript
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+function Get-GitBlobHash([byte[]]$Bytes) {
+    # Git hashes the blob header and the exact file bytes, including line endings.
+    $header = [Text.Encoding]::ASCII.GetBytes("blob $($Bytes.Length)`0")
+    $sha1 = [Security.Cryptography.SHA1]::Create()
+    try {
+        return [BitConverter]::ToString($sha1.ComputeHash([byte[]]($header + $Bytes))).Replace('-', '').ToLowerInvariant()
+    }
+    finally {
+        $sha1.Dispose()
+    }
+}
+
+function Save-CachedScript([string]$Path, [byte[]]$Bytes) {
+    $pending = "$Path.$([guid]::NewGuid()).tmp"
+    try {
+        [IO.File]::WriteAllBytes($pending, $Bytes)
+        if ([IO.File]::Exists($Path)) {
+            [IO.File]::Replace($pending, $Path, [NullString]::Value)
+        }
+        else {
+            [IO.File]::Move($pending, $Path)
+        }
+    }
+    catch [IO.IOException] {
+        # Another run can update the shared cache. This run already has its verified copy.
+        Write-Warning "Could not update the cache for $(Split-Path -Leaf $Path): $_"
+    }
+    finally {
+        [IO.File]::Delete($pending)
+    }
+}
+
+$repo = 'https://codeberg.org/Zerohazard8x/scripts'
+$api = 'https://codeberg.org/api/v1/repos/Zerohazard8x/scripts'
+$cache = Join-Path $env:TEMP 'Zerohazard8x-scripts/cache'
+[void][IO.Directory]::CreateDirectory($cache)
+
+$paths = @('tasks.ps1', 'wifi/import.ps1')
+if ($StartupScript) {
+    $paths = @('startup/common.bat', "startup/$StartupScript") + $paths
+}
+
+# Pin both the hash lookup and any downloads to the same revision of main.
+if ($PSVersionTable.PSEdition -eq 'Desktop') {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+}
+$request = @{ UseBasicParsing = $true; TimeoutSec = 30 }
+$revision = (Invoke-RestMethod @request -Uri "$api/branches/main").commit.id
+if ($revision -notmatch '^[0-9a-f]{40}$') {
+    throw 'Codeberg did not return a valid commit ID for main.'
+}
+
+$hashes = @{}
+$page = 1
+do {
+    $tree = Invoke-RestMethod @request -Uri "$api/git/trees/${revision}?recursive=true&page=$page"
+    foreach ($entry in $tree.tree) {
+        if ($entry.path -cin $paths -and $entry.type -eq 'blob' -and $entry.mode -in '100644', '100755' -and $entry.sha -match '^[0-9a-f]{40}$') {
+            $hashes[$entry.path] = $entry.sha
+        }
+    }
+    $page++
+} while ($tree.truncated -and $hashes.Count -lt $paths.Count)
+
+foreach ($repoPath in $paths) {
+    $name = Split-Path -Leaf $repoPath
+    $cachedFile = Join-Path $cache $name
+    $stagedFile = Join-Path $Destination $name
+    $expectedHash = $hashes[$repoPath]
+
+    try {
+        if (-not $expectedHash) {
+            throw "No Git blob hash was found for $repoPath at $revision."
+        }
+
+        if ([IO.File]::Exists($cachedFile)) {
+            $bytes = [IO.File]::ReadAllBytes($cachedFile)
+            if ((Get-GitBlobHash $bytes) -eq $expectedHash) {
+                Write-Host "Using cached $name"
+                [IO.File]::WriteAllBytes($stagedFile, $bytes)
+                continue
+            }
+        }
+
+        Write-Host "Downloading $name"
+        Invoke-WebRequest @request -Uri "$repo/raw/commit/$revision/$repoPath" -OutFile "$stagedFile.download"
+        $bytes = [IO.File]::ReadAllBytes("$stagedFile.download")
+        if ((Get-GitBlobHash $bytes) -ne $expectedHash) {
+            throw "Git blob hash did not match for $repoPath at $revision."
+        }
+        [IO.File]::Move("$stagedFile.download", $stagedFile)
+        Save-CachedScript $cachedFile $bytes
+    }
+    catch {
+        if ($repoPath -ne 'wifi/import.ps1') { throw }
+        Write-Warning "Skipping the optional public Wi-Fi import: $_"
+    }
+    finally {
+        [IO.File]::Delete("$stagedFile.download")
+    }
+}
+
+# The scheduler's working directory can supply a private import. Keep it out of the shared cache.
+$privateImport = Join-Path (Get-Location).Path 'import_private.ps1'
+if (-not [IO.File]::Exists($privateImport)) {
+    $privateImport = Join-Path $LauncherDirectory 'import_private.ps1'
+}
+if ([IO.File]::Exists($privateImport)) {
+    [IO.File]::Copy($privateImport, (Join-Path $Destination 'import_private.ps1'))
+}
