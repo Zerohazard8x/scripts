@@ -123,18 +123,107 @@ remove_system() {
 	fi
 }
 
-matches_pin() {
-	local digest
-	[[ -r $1 ]] || return 1
-	digest=$(sha256sum < "$1") || return
-	[[ ${digest%% *} == "$SETUP_LINUX_SHA256" ]]
+request() {
+	curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+		--retry 2 --max-time 60 "$@"
 }
 
-download_setup() {
-	rm -f -- "$setup" &&
-		curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-			--retry 2 --max-time 60 --output "$setup" "$1" &&
-		grep -Fxq -- '# Linux startup and maintenance instructions for downloader.sh' "$setup"
+read_metadata() {
+	if command -v jq >/dev/null 2>&1; then
+		case $1 in
+			commit) jq -er '.commit | .id // .sha' ;;
+			blob) jq -er '.tree[] | select(.path == "setup_linux.sh" and .type == "blob" and (.mode == "100644" or .mode == "100755")) | .sha' ;;
+		esac
+	else
+		python3 -I -c '
+import json
+import sys
+
+data = json.load(sys.stdin)
+if sys.argv[1] == "commit":
+    commit = data["commit"]
+    value = commit.get("id") or commit.get("sha")
+else:
+    value = next(
+        (entry["sha"] for entry in data["tree"]
+         if entry["path"] == "setup_linux.sh" and entry["type"] == "blob"
+         and entry["mode"] in ("100644", "100755")),
+        None,
+    )
+if not isinstance(value, str):
+    sys.exit("Missing startup script metadata.")
+print(value)
+' "$1"
+	fi
+}
+
+verify_setup() {
+	local algorithm=$1 expected=$2 digest size
+	if [[ $algorithm == sha256 ]]; then
+		digest=$(sha256sum < "$setup") || return
+	else
+		# Git hashes a blob header followed by the exact file bytes.
+		size=$(stat -c %s -- "$setup") || return
+		digest=$({ printf 'blob %s\0' "$size" && cat -- "$setup"; } | sha1sum) || return
+	fi
+	[[ ${digest%% *} == "$expected" ]] &&
+		grep -Fxq -- '# Linux startup and maintenance instructions for downloader.sh' "$setup" &&
+		/bin/bash -n "$setup"
+}
+
+open_cache() {
+	if (( EUID == 0 )); then
+		cache_dir=/var/cache/zerohazard-startup
+	else
+		cache_dir=${XDG_CACHE_HOME:-$HOME/.cache}/zerohazard-startup
+	fi
+	# The system job must only read scripts from its own cache.
+	if [[ ! -L $cache_dir ]] &&
+		{ [[ ! -e $cache_dir ]] || [[ -d $cache_dir && -O $cache_dir ]]; } &&
+		install -d -m 0700 -- "$cache_dir"; then
+		cache=$cache_dir/setup_linux.sh
+	else
+		printf 'Warning: Could not use the startup script cache at %s.\n' "$cache_dir" >&2
+	fi
+}
+
+save_cache() {
+	[[ -n $cache ]] || return 0
+	pending=$(mktemp "$cache_dir/.setup_linux.XXXXXX") || return
+	if cp -- "$setup" "$pending" && mv -fT -- "$pending" "$cache"; then
+		pending=
+		return 0
+	fi
+	rm -f -- "$pending"
+	pending=
+	return 1
+}
+
+stage_setup() {
+	local url=$1 algorithm=$2 expected=$3
+	# Verify the run's copy so a concurrent cache update cannot change the file we execute.
+	if [[ -n $cache && -f $cache && ! -L $cache ]] &&
+		cp -- "$cache" "$setup" && verify_setup "$algorithm" "$expected"; then
+		printf 'Using cached setup_linux.sh.\n'
+		return 0
+	fi
+
+	printf 'Downloading setup_linux.sh from %s.\n' "$url"
+	rm -f -- "$setup" && request --output "$setup" "$url" || return
+	if ! verify_setup "$algorithm" "$expected"; then
+		printf 'Downloaded setup_linux.sh failed verification.\n' >&2
+		return 1
+	fi
+	save_cache || printf 'Warning: Could not update the startup script cache.\n' >&2
+}
+
+stage_main() {
+	local api=$1 raw_commit_url=$2 revision blob
+	revision=$(request "$api/branches/main" | read_metadata commit) || return
+	[[ $revision =~ ^[0-9a-f]{40}$ ]] || return 1
+	blob=$(request "$api/git/trees/$revision" | read_metadata blob) || return
+	[[ $blob =~ ^[0-9a-f]{40}$ ]] || return 1
+	stage_setup "$raw_commit_url/$revision/setup_linux.sh" git "$blob"
 }
 
 [[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
@@ -150,26 +239,29 @@ if (($#)); then
 	esac
 fi
 if [[ -n ${SETUP_LINUX_COMMIT:-}${SETUP_LINUX_SHA256:-} ]]; then valid_pin || exit 1; fi
+if [[ -z ${SETUP_LINUX_COMMIT:-} ]] && ! command -v jq >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+	printf 'Install jq or Python 3 to check the Git hash for setup_linux.sh.\n' >&2
+	exit 1
+fi
 # Remove snapshots left by the earlier installer, keeping the checkout intact.
 for installed in "$system_script" "${HOME:-}/$user_script_relative"; do
 	if [[ $launcher -ef ${installed%/*}/downloader.sh ]]; then rm -f -- "$installed" || exit; fi
 done
 staging=$(mktemp -d) || exit
-trap 'rm -rf -- "$staging"' EXIT
+pending=
+trap 'rm -rf -- "$staging"; if [[ -n $pending ]]; then rm -f -- "$pending"; fi' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 setup=$staging/setup_linux.sh
+cache=
+open_cache
 github=https://raw.githubusercontent.com/Zerohazard8x/scripts
-printf '\n=== Now running: downloading setup_linux.sh ===\n'
+printf '\n=== Now running: checking setup_linux.sh ===\n'
 if [[ -n ${SETUP_LINUX_COMMIT:-} ]]; then
-	download_setup "$github/$SETUP_LINUX_COMMIT/setup_linux.sh" || exit 1
-	if ! matches_pin "$setup"; then
-		printf 'Downloaded setup_linux.sh failed SHA-256 verification.\n' >&2
-		exit 1
-	fi
-elif ! download_setup https://codeberg.org/Zerohazard8x/scripts/raw/branch/main/setup_linux.sh &&
-	! download_setup "$github/main/setup_linux.sh"; then
-	printf 'Could not download a compatible setup_linux.sh.\n' >&2
+	stage_setup "$github/$SETUP_LINUX_COMMIT/setup_linux.sh" sha256 "$SETUP_LINUX_SHA256" || exit 1
+elif ! stage_main https://codeberg.org/api/v1/repos/Zerohazard8x/scripts https://codeberg.org/Zerohazard8x/scripts/raw/commit &&
+	! stage_main https://api.github.com/repos/Zerohazard8x/scripts "$github"; then
+	printf 'Could not verify setup_linux.sh against main on Codeberg or GitHub.\n' >&2
 	exit 1
 fi
-/bin/bash -n "$setup" && /bin/bash "$setup"
+/bin/bash "$setup"
