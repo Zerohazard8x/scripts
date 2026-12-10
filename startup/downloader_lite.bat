@@ -17,10 +17,14 @@ mkdir "%downloadDir%" || (endlocal & exit /b 1)
 
 call :Status "checking startup scripts"
 call :SyncScripts
-if errorlevel 1 (
-    echo Startup script synchronization failed.
-    set "rc=1"
-    goto :cleanup
+if errorlevel 1 goto :syncFailed
+
+@REM Check the required files before calling either staged batch script.
+for %%F in (common.bat "%startupScript%" tasks.ps1) do (
+    if not exist "%downloadDir%\%%~F" (
+        echo Required startup script %%~F was not staged.
+        goto :syncFailed
+    )
 )
 
 @REM Use the verified common script's idle check before running the remaining tasks.
@@ -38,14 +42,18 @@ call "%downloadDir%\%startupScript%"
 set "rc=%errorlevel%"
 goto :cleanup
 
+:syncFailed
+echo Startup script synchronization failed.
+set "rc=1"
+goto :cleanup
+
 :cancelled
 echo Startup tasks cancelled.
 set "rc=0"
 
 :cleanup
 call :Status "cleaning up this run"
-rmdir /s /q "%downloadDir%"
-if not "%rc%"=="0" pause
+if exist "%downloadDir%\." rmdir /s /q "%downloadDir%"
 endlocal & exit /b %rc%
 
 :Status
@@ -62,17 +70,20 @@ call :SyncScripts
 endlocal & exit /b %errorlevel%
 
 :SyncScripts
-@REM Run the PowerShell at the end of this launcher in memory.
+@REM Wait for Windows PowerShell to finish before running or removing its staged scripts.
 set "STARTUP_SYNC_DESTINATION=%downloadDir%"
 set "STARTUP_SYNC_ENTRY=%startupScript%"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
-    "$ErrorActionPreference = 'Stop';" ^
+start "" /b /wait "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command ^
+    "$ErrorActionPreference = 'Stop'; try {" ^
     "$parts = [IO.File]::ReadAllText($env:STARTUP_SYNC_SOURCE) -split '(?m)^# Embedded startup synchronization\r?$', 2;" ^
     "if ($parts.Count -ne 2) { throw 'Embedded startup synchronization code was not found.' };" ^
     "$syncArgs = @{ Destination = $env:STARTUP_SYNC_DESTINATION; LauncherDirectory = [IO.Path]::GetDirectoryName($env:STARTUP_SYNC_SOURCE) };" ^
     "if ($env:STARTUP_SYNC_ENTRY) { $syncArgs.StartupScript = $env:STARTUP_SYNC_ENTRY };" ^
-    "& ([scriptblock]::Create($parts[1])) @syncArgs"
-exit /b %errorlevel%
+    "& ([scriptblock]::Create($parts[1])) @syncArgs; exit 0" ^
+    "} catch { [Console]::Error.WriteLine(('Could not prepare startup scripts: {0}' -f $_.Exception.Message)); exit 1 }"
+if errorlevel 1 exit /b 1
+if not errorlevel 0 exit /b 1
+exit /b 0
 
 # Embedded startup synchronization
 [CmdletBinding()]
@@ -84,6 +95,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+
+if (-not [IO.Directory]::Exists($Destination)) {
+    throw "The startup run directory is missing: $Destination"
+}
 
 function Get-GitBlobHash([byte[]]$Bytes) {
     # Git hashes the blob header and the exact file bytes, including line endings.
@@ -113,7 +128,7 @@ function Save-CachedScript([string]$Path, [byte[]]$Bytes) {
         Write-Warning "Could not update the cache for $(Split-Path -Leaf $Path): $_"
     }
     finally {
-        [IO.File]::Delete($pending)
+        Remove-Item -LiteralPath $pending -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -183,7 +198,7 @@ foreach ($repoPath in $paths) {
         Write-Warning "Skipping the optional public Wi-Fi import: $_"
     }
     finally {
-        [IO.File]::Delete("$stagedFile.download")
+        Remove-Item -LiteralPath "$stagedFile.download" -Force -ErrorAction SilentlyContinue
     }
 }
 
