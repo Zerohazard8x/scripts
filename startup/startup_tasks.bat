@@ -99,10 +99,7 @@ if exist "%PYEXE%" (
         "%PYEXE%" "%ProgramFiles%\vapoursynth\vsrepo\vsrepo.py" install havsfunc mvsfunc vsrife lsmas||pause
     )
 
-    @REM Freeze installed top-level packages, resolve compatible upgrades, then enforce pip dependency consistency.
-    where powershell >nul 2>&1 && (
-        call :UpgradeFrozenRequirements "%PYEXE%"||pause
-    )
+    call :UpgradeFrozenRequirements "%PYEXE%" ""||pause
 
     @REM @REM packages not dependencies of any other package
     @REM python -m pip install pipdeptree
@@ -124,10 +121,7 @@ if exist "%PY312EXE%" (
         "%PY312EXE%" -m pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128||pause
     )
 
-    @REM Freeze installed top-level packages, resolve compatible upgrades, then enforce pip dependency consistency.
-    where powershell >nul 2>&1 && (
-        call :UpgradeFrozenRequirements "%PY312EXE%"||pause
-    )
+    call :UpgradeFrozenRequirements "%PY312EXE%" "%AUTO_REMOVE_312%"||pause
 )
 
 :PYTHON_MAINTENANCE_DONE
@@ -274,48 +268,130 @@ exit /b 0
 @REM Upgrade an interpreter from its current package inventory while preserving dependency compatibility.
 :UpgradeFrozenRequirements
 call :Status "Python dependency upgrades"
-set "SCRIPT_PYTHON_EXE=%~1"
-set "SCRIPT_ID=%RANDOM%-%RANDOM%"
-set "SCRIPT_PACKAGES_JSON=%TEMP%\packages-%SCRIPT_ID%.json"
-set "SCRIPT_UPGRADE_FILE=%TEMP%\requirements-upgrade-%SCRIPT_ID%.txt"
-set "SCRIPT_UPGRADE_RC=0"
-
-@REM Generate lower-bounded requirements from installed versions so upgrades never intentionally downgrade packages.
-@REM Exclude editable installs and packaging bootstrap tools because they need separate ownership and upgrade handling.
-"%SCRIPT_PYTHON_EXE%" -m pip list --format=json --exclude-editable --exclude pip --exclude setuptools --exclude wheel --exclude distribute > "%SCRIPT_PACKAGES_JSON%"
-if errorlevel 1 (
-    set "SCRIPT_UPGRADE_RC=!errorlevel!"
-    goto :UpgradeFrozenRequirementsCleanup
-)
-
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ^
-    "$j = Get-Content -Raw -LiteralPath $env:SCRIPT_PACKAGES_JSON | ConvertFrom-Json; " ^
-    "$j | Where-Object { $_.version -notmatch '\+' } | ForEach-Object { '{0}>={1}' -f $_.name, $_.version } | Set-Content -LiteralPath $env:SCRIPT_UPGRADE_FILE -Encoding ASCII"
-
-if errorlevel 1 (
-    set "SCRIPT_UPGRADE_RC=!errorlevel!"
-    goto :UpgradeFrozenRequirementsCleanup
-)
-
-@REM Resolve dependencies and install
-"%SCRIPT_PYTHON_EXE%" -m pip install --upgrade --upgrade-strategy eager -r "%SCRIPT_UPGRADE_FILE%"
-if errorlevel 1 (
-    set "SCRIPT_UPGRADE_RC=!errorlevel!"
-    goto :UpgradeFrozenRequirementsCleanup
-)
-
-@REM Run pip check last because a successful install can still leave incompatible declared dependencies.
-"%SCRIPT_PYTHON_EXE%" -m pip check
-set "SCRIPT_UPGRADE_RC=%errorlevel%"
-
-:UpgradeFrozenRequirementsCleanup
-del /q /f "%SCRIPT_PACKAGES_JSON%" 2>nul
-del /q /f "%SCRIPT_UPGRADE_FILE%" 2>nul
-
-exit /b %SCRIPT_UPGRADE_RC%
+setlocal DisableDelayedExpansion
+"%~1" -c "import sys,pathlib; exec(pathlib.Path(sys.argv[1]).read_bytes().split(b'\n# BEGIN PYTHON',1)[1])" "%~f0" "%~2"
+exit /b %errorlevel%
 
 :Status
 title Now running: %~1
 echo.
 echo === Now running: %~1 ===
 exit /b 0
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+def key(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+def pip(*args, capture=False):
+    return subprocess.run([sys.executable, "-m", "pip", *args],
+                          stdout=subprocess.PIPE if capture else None)
+
+def data(*args):
+    result = pip(*args, capture=True)
+    result.check_returncode()
+    return json.loads(result.stdout)
+
+def check():
+    result = pip("check", capture=True)
+    output = result.stdout.decode(errors="replace")
+    print(output, end="", flush=True)
+    return result.returncode, output.splitlines()
+
+def removable(name, version):
+    inventory = data("inspect")["installed"]
+    matches = []
+    for item in inventory:
+        meta = item["metadata"]
+        if key(meta["name"]) == name:
+            matches.append(item)
+            continue
+        for spec in meta.get("requires_dist", []):
+            match = re.match(r"\s*([\w.-]+)", spec)
+            if not match:
+                return False
+            if key(match[1]) != name:
+                continue
+            # Ignore unselected optional extras and inactive platform markers.
+            # If marker parsing is unavailable, keep the package.
+            if ";" in spec:
+                try:
+                    from pip._vendor.packaging.requirements import Requirement
+                    marker = Requirement(spec).marker
+                    if marker and not marker.evaluate({"extra": ""}):
+                        continue
+                except Exception:
+                    return False
+            print("Keeping", name, "because", meta["name"], "declares", spec, flush=True)
+            return False
+    return (len(matches) == 1 and matches[0]["metadata"]["version"] == version
+            and matches[0].get("installer") == "pip" and "direct_url" not in matches[0])
+
+def sole_conflict(lines, allowed):
+    names = set()
+    for line in lines:
+        match = re.fullmatch(r"([\w.-]+) (\S+) has requirement .+, but you have .+\.", line)
+        if not match or key(match[1]) not in allowed:
+            return None
+        names.add((key(match[1]), match[2]))
+    return next(iter(names)) if len(names) == 1 else None
+
+def upgrade(folder):
+    allowed = {key(n) for n in sys.argv[2].split()}
+    items = data("list", "--format=json", "--exclude-editable")
+    skip = {"pip", "setuptools", "wheel", "distribute"}
+    versions = {key(p["name"]): p["version"] for p in items
+                if key(p["name"]) not in skip and "+" not in p["version"]}
+    if not versions:
+        return pip("check").returncode
+    req = folder / "upgrade.txt"
+    install = ("install", "--upgrade", "--upgrade-strategy", "eager", "-r", str(req))
+    def write(exclude=None):
+        req.write_text("".join(f"{n}>={v}\n" for n,v in versions.items() if n != exclude),
+                       encoding="ascii")
+
+    write()
+    rc = pip(*install).returncode
+    status, lines = check()
+    if status != 1:
+        return rc or status
+    candidate = sole_conflict(lines, allowed)
+    if not candidate:
+        return rc or status
+    name, version = candidate
+    if versions.get(name) != version or not removable(name, version):
+        return rc or status
+
+    if rc:
+        # Keep the candidate installed until the remaining upgrade succeeds.
+        if len(versions) < 2:
+            return rc
+        write(name)
+        report = folder / "plan.json"
+        print("Testing upgrade without the explicit requirement for", name, flush=True)
+        if pip(*install, "--dry-run", "--report", str(report)).returncode:
+            return rc
+        plan = json.loads(report.read_bytes())["install"]
+        if any(key(p["metadata"]["name"]) == name for p in plan):
+            return rc
+        retry = pip(*install).returncode
+        if retry:
+            return retry
+        status, lines = check()
+        if not status:
+            return 0
+        if status != 1 or sole_conflict(lines, allowed) != candidate or not removable(name, version):
+            return status
+
+    print(f"Removing conflicting package {name}=={version} from {sys.executable}", flush=True)
+    result = pip("uninstall", "-y", name)
+    return result.returncode or pip("check").returncode
+
+with TemporaryDirectory(prefix="startup-upgrade-") as tmp:
+    sys.exit(upgrade(Path(tmp)))

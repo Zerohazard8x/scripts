@@ -365,7 +365,7 @@ update_python_packages() {
 	local python=$1 resolve_cuda=$2
 	shift 2
 	local -a pip=("$python" -I -m pip --disable-pip-version-check --no-input)
-	local -a installed=() cuda_index=()
+	local -a cuda_index=()
 	if (( resolve_cuda )); then
 		cuda_index=(--extra-index-url https://download.pytorch.org/whl/cu128)
 	fi
@@ -379,27 +379,155 @@ import json
 import sys
 
 for package in json.load(sys.stdin):
-    name = package["name"]
-    if sys.argv[1] == "1" and name.lower() in {"torch", "torchvision", "torchaudio"}:
-        continue
-    version = package["version"]
-    operator = "==" if "+" in version else ">="
-    print(f"{name}{operator}{version}")
+	name = package["name"]
+	if sys.argv[1] == "1" and name.lower() in {"torch", "torchvision", "torchaudio"}:
+		continue
+	version = package["version"]
+	operator = "==" if "+" in version else ">="
+	print(f"{name}{operator}{version}")
 ' "$resolve_cuda" > "$work_dir/requirements.txt"; then
 		return 1
 	fi
-	installed=(-r "$work_dir/requirements.txt")
-	"${pip[@]}" install --upgrade --upgrade-strategy eager "${cuda_index[@]}" "${installed[@]}" "$@" || return
+	local allowed=""
+	if [[ $python == "$user_state/python312/bin/python" ]]; then
+		allowed=$AUTO_REMOVE_312
+	fi
+	"$python" -I - "$allowed" "$work_dir/requirements.txt" "${cuda_index[@]}" "$@" <<'PY_UPGRADE' || return
+# Embedded Python for the upgrade routine. Run through update_python_packages.
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+def key(name):
+	return re.sub(r"[-_.]+", "-", name).lower()
+
+def pip(*args, capture=False):
+	return subprocess.run([sys.executable, "-I", "-m", "pip", "--disable-pip-version-check", "--no-input", *args],
+								stdout=subprocess.PIPE if capture else None)
+
+def data(*args):
+	result = pip(*args, capture=True)
+	result.check_returncode()
+	return json.loads(result.stdout)
+
+def check():
+	result = pip("check", capture=True)
+	output = result.stdout.decode(errors="replace")
+	print(output, end="", flush=True)
+	return result.returncode, output.splitlines()
+
+def removable(name, version):
+	inventory = data("inspect")["installed"]
+	matches = []
+	for item in inventory:
+		meta = item["metadata"]
+		if key(meta["name"]) == name:
+			matches.append(item)
+			continue
+		for spec in meta.get("requires_dist", []):
+			match = re.match(r"\s*([\w.-]+)", spec)
+			if not match:
+				return False
+			if key(match[1]) != name:
+				continue
+			# Ignore unselected optional extras and inactive platform markers.
+			# If marker parsing is unavailable, keep the package.
+			if ";" in spec:
+				try:
+					from pip._vendor.packaging.requirements import Requirement
+					marker = Requirement(spec).marker
+					if marker and not marker.evaluate({"extra": ""}):
+						continue
+				except Exception:
+					return False
+			print("Keeping", name, "because", meta["name"], "declares", spec, flush=True)
+			return False
+	return (len(matches) == 1 and matches[0]["metadata"]["version"] == version
+			and matches[0].get("installer") == "pip" and "direct_url" not in matches[0]
+			and Path(matches[0]["metadata_location"]).resolve().is_relative_to(Path(sys.prefix).resolve()))
+
+def sole_conflict(lines, allowed):
+	names = set()
+	for line in lines:
+		match = re.fullmatch(r"([\w.-]+) (\S+) has requirement .+, but you have .+\.", line)
+		if not match or key(match[1]) not in allowed:
+			return None
+		names.add((key(match[1]), match[2]))
+	return next(iter(names)) if len(names) == 1 else None
+
+def upgrade(folder):
+	allowed = {key(n) for n in sys.argv[1].split()}
+	allowed.clear()
+
+	# Always retain explicitly requested tools, including extras.
+	for arg in sys.argv[3:]:
+		match = re.match(r"[\w.-]+", arg)
+		if match:
+			allowed.discard(key(match[0]))
+	lines_in = Path(sys.argv[2]).read_text().splitlines()
+	requirements = {}
+	versions = {}
+	for line in lines_in:
+		name, op, version = re.split(r"(>=|==)", line, maxsplit=1)
+		requirements[key(name)] = line
+		if op == ">=":
+			versions[key(name)] = version
+	req = folder / "upgrade.txt"
+	install = ("install", "--upgrade", "--upgrade-strategy", "eager", "-r", str(req), *sys.argv[3:])
+	def write(exclude=None):
+		req.write_text("".join(line + "\n" for n,line in requirements.items() if n != exclude),
+								encoding="ascii")
+
+	write()
+	rc = pip(*install).returncode
+	status, lines = check()
+	if status != 1:
+		return rc or status
+	candidate = sole_conflict(lines, allowed)
+	if not candidate:
+		return rc or status
+	name, version = candidate
+	if versions.get(name) != version or not removable(name, version):
+		return rc or status
+
+	if rc:
+		# Keep the candidate installed until the remaining upgrade succeeds.
+		write(name)
+		report = folder / "plan.json"
+		print("Testing upgrade without the explicit requirement for", name, flush=True)
+		if pip(*install, "--dry-run", "--report", str(report)).returncode:
+			return rc
+		plan = json.loads(report.read_bytes())["install"]
+		if any(key(p["metadata"]["name"]) == name for p in plan):
+			return rc
+		retry = pip(*install).returncode
+		if retry:
+			return retry
+		status, lines = check()
+		if not status:
+			return 0
+		if status != 1 or sole_conflict(lines, allowed) != candidate or not removable(name, version):
+			return status
+
+	print(f"Removing conflicting package {name}=={version} from {sys.executable}", flush=True)
+	result = pip("uninstall", "-y", name)
+	return result.returncode or pip("check").returncode
+
+with TemporaryDirectory(prefix="startup-upgrade-") as tmp:
+	sys.exit(upgrade(Path(tmp)))
+PY_UPGRADE
 	if (( resolve_cuda )); then
 		# Resolve PyTorch and WhisperX together so their version requirements agree.
 		"$python" -I -c '
 from importlib.metadata import version
 
 if not version("torch").endswith("+cu128"):
-    raise SystemExit("PyTorch CUDA 12.8 wheel was unavailable")
+	raise SystemExit("PyTorch wheel was unavailable")
 ' || return
 	fi
-	"${pip[@]}" check
 }
 
 primary_python() {
@@ -433,6 +561,10 @@ python312() {
 	fi
 	update_python_packages "$directory/bin/python" "$resolve_cuda" "${packages[@]}" &&
 		link_python_tools "$directory" whisperx ffsubsync demucs
+	
+	# python -m pip install -U stable-ts
+	# python -m pip install -U qwen-asr
+	# python -m pip install -U "mistral-common[audio]" transformers accelerate bitsandbytes
 }
 
 link_python_tools() {
