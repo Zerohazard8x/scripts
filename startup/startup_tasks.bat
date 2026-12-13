@@ -291,7 +291,7 @@ def key(name):
 
 def pip(*args, capture=False):
     return subprocess.run([sys.executable, "-m", "pip", *args],
-                          stdout=subprocess.PIPE if capture else None)
+                                stdout=subprocess.PIPE if capture else None)
 
 def data(*args):
     result = pip(*args, capture=True)
@@ -344,17 +344,16 @@ def sole_conflict(lines, allowed):
 
 def upgrade(folder):
     allowed = {key(n) for n in sys.argv[2].split()}
-    items = data("list", "--format=json", "--exclude-editable")
-    skip = {"pip", "setuptools", "wheel", "distribute"}
+    items = data("list", "--format=json")
     versions = {key(p["name"]): p["version"] for p in items
-                if key(p["name"]) not in skip and "+" not in p["version"]}
+                if "+" not in p["version"]}
     if not versions:
         return pip("check").returncode
     req = folder / "upgrade.txt"
     install = ("install", "--upgrade", "--upgrade-strategy", "eager", "-r", str(req))
     def write(exclude=None):
         req.write_text("".join(f"{n}>={v}\n" for n,v in versions.items() if n != exclude),
-                       encoding="ascii")
+                                encoding="ascii")
 
     write()
     rc = pip(*install).returncode

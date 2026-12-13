@@ -373,7 +373,7 @@ update_python_packages() {
 		work_dir=$(mktemp -d) || return
 	fi
 	# Keep local builds (such as CUDA wheels) pinned during general upgrades.
-	if ! "${pip[@]}" list --format=json --exclude-editable --exclude pip --exclude setuptools --exclude wheel --exclude distribute |
+	if ! "${pip[@]}" list --format=json |
 		"$python" -I -c '
 import json
 import sys
@@ -389,9 +389,6 @@ for package in json.load(sys.stdin):
 		return 1
 	fi
 	local allowed=""
-	if [[ $python == "$user_state/python312/bin/python" ]]; then
-		allowed=$AUTO_REMOVE_312
-	fi
 	"$python" -I - "$allowed" "$work_dir/requirements.txt" "${cuda_index[@]}" "$@" <<'PY_UPGRADE' || return
 # Embedded Python for the upgrade routine. Run through update_python_packages.
 import json

@@ -291,10 +291,9 @@ def sole_conflict(lines, allowed):
 
 def upgrade(folder):
     allowed = {key(n) for n in sys.argv[2].split()}
-    items = data("list", "--format=json", "--exclude-editable")
-    skip = {"pip", "setuptools", "wheel", "distribute"}
+    items = data("list", "--format=json")
     versions = {key(p["name"]): p["version"] for p in items
-                if key(p["name"]) not in skip and "+" not in p["version"]}
+                if "+" not in p["version"]}
     if not versions:
         return pip("check").returncode
     req = folder / "upgrade.txt"
