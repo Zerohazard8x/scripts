@@ -390,7 +390,7 @@ for package in json.load(sys.stdin):
 	fi
 	local allowed=""
 	"$python" -I - "$allowed" "$work_dir/requirements.txt" "${cuda_index[@]}" "$@" <<'PY_UPGRADE' || return
-# Embedded Python for the upgrade routine. Run through update_python_packages.
+# Embedded Python for the upgrade routine
 import json
 from pathlib import Path
 import re

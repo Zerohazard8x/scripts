@@ -277,7 +277,7 @@ title Now running: %~1
 echo.
 echo === Now running: %~1 ===
 exit /b 0
-
+# BEGIN PYTHON
 import json
 import os
 from pathlib import Path
