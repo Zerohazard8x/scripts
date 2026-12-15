@@ -99,7 +99,7 @@ if exist "%PYEXE%" (
         "%PYEXE%" "%ProgramFiles%\vapoursynth\vsrepo\vsrepo.py" install havsfunc mvsfunc vsrife lsmas||pause
     )
 
-    call :UpgradeFrozenRequirements "%PYEXE%" ""||pause
+    call :UpgradeFrozenRequirements "%PYEXE%"||pause
 
     @REM @REM packages not dependencies of any other package
     @REM python -m pip install pipdeptree
@@ -121,7 +121,7 @@ if exist "%PY312EXE%" (
         "%PY312EXE%" -m pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128||pause
     )
 
-    call :UpgradeFrozenRequirements "%PY312EXE%" "%AUTO_REMOVE_312%"||pause
+    call :UpgradeFrozenRequirements "%PY312EXE%"||pause
 )
 
 :PYTHON_MAINTENANCE_DONE
@@ -269,7 +269,7 @@ exit /b 0
 :UpgradeFrozenRequirements
 call :Status "Python dependency upgrades"
 setlocal DisableDelayedExpansion
-"%~1" -c "import sys,pathlib; exec(pathlib.Path(sys.argv[1]).read_bytes().split(b'\n# BEGIN PYTHON',1)[1])" "%~f0" "%~2"
+"%~1" -c "import sys,pathlib; exec(pathlib.Path(sys.argv[1]).read_bytes().split(b'\n# BEGIN PYTHON',1)[1])" "%~f0"
 exit /b %errorlevel%
 
 :Status
@@ -333,17 +333,16 @@ def removable(name, version):
     return (len(matches) == 1 and matches[0]["metadata"]["version"] == version
             and matches[0].get("installer") == "pip" and "direct_url" not in matches[0])
 
-def sole_conflict(lines, allowed):
+def sole_conflict(lines):
     names = set()
     for line in lines:
         match = re.fullmatch(r"([\w.-]+) (\S+) has requirement .+, but you have .+\.", line)
-        if not match or key(match[1]) not in allowed:
+        if not match:
             return None
         names.add((key(match[1]), match[2]))
     return next(iter(names)) if len(names) == 1 else None
 
 def upgrade(folder):
-    allowed = {key(n) for n in sys.argv[2].split()}
     items = data("list", "--format=json")
     versions = {key(p["name"]): p["version"] for p in items
                 if "+" not in p["version"]}
@@ -360,7 +359,7 @@ def upgrade(folder):
     status, lines = check()
     if status != 1:
         return rc or status
-    candidate = sole_conflict(lines, allowed)
+    candidate = sole_conflict(lines)
     if not candidate:
         return rc or status
     name, version = candidate
@@ -385,7 +384,7 @@ def upgrade(folder):
         status, lines = check()
         if not status:
             return 0
-        if status != 1 or sole_conflict(lines, allowed) != candidate or not removable(name, version):
+        if status != 1 or sole_conflict(lines) != candidate or not removable(name, version):
             return status
 
     print(f"Removing conflicting package {name}=={version} from {sys.executable}", flush=True)

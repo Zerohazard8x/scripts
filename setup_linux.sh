@@ -388,8 +388,7 @@ for package in json.load(sys.stdin):
 ' "$resolve_cuda" > "$work_dir/requirements.txt"; then
 		return 1
 	fi
-	local allowed=""
-	"$python" -I - "$allowed" "$work_dir/requirements.txt" "${cuda_index[@]}" "$@" <<'PY_UPGRADE' || return
+	"$python" -I - "$work_dir/requirements.txt" "${cuda_index[@]}" "$@" <<'PY_UPGRADE' || return
 # Embedded Python for the upgrade routine
 import json
 from pathlib import Path
@@ -446,25 +445,23 @@ def removable(name, version):
 			and matches[0].get("installer") == "pip" and "direct_url" not in matches[0]
 			and Path(matches[0]["metadata_location"]).resolve().is_relative_to(Path(sys.prefix).resolve()))
 
-def sole_conflict(lines, allowed):
+def sole_conflict(lines, protected):
 	names = set()
 	for line in lines:
 		match = re.fullmatch(r"([\w.-]+) (\S+) has requirement .+, but you have .+\.", line)
-		if not match or key(match[1]) not in allowed:
+		if not match or key(match[1]) in protected:
 			return None
 		names.add((key(match[1]), match[2]))
 	return next(iter(names)) if len(names) == 1 else None
 
 def upgrade(folder):
-	allowed = {key(n) for n in sys.argv[1].split()}
-	allowed.clear()
+	protected = set()
 
-	# Always retain explicitly requested tools, including extras.
-	for arg in sys.argv[3:]:
+	for arg in sys.argv[2:]:
 		match = re.match(r"[\w.-]+", arg)
 		if match:
-			allowed.discard(key(match[0]))
-	lines_in = Path(sys.argv[2]).read_text().splitlines()
+			protected.add(key(match[0]))
+	lines_in = Path(sys.argv[1]).read_text().splitlines()
 	requirements = {}
 	versions = {}
 	for line in lines_in:
@@ -473,7 +470,7 @@ def upgrade(folder):
 		if op == ">=":
 			versions[key(name)] = version
 	req = folder / "upgrade.txt"
-	install = ("install", "--upgrade", "--upgrade-strategy", "eager", "-r", str(req), *sys.argv[3:])
+	install = ("install", "--upgrade", "--upgrade-strategy", "eager", "-r", str(req), *sys.argv[2:])
 	def write(exclude=None):
 		req.write_text("".join(line + "\n" for n,line in requirements.items() if n != exclude),
 								encoding="ascii")
@@ -483,7 +480,7 @@ def upgrade(folder):
 	status, lines = check()
 	if status != 1:
 		return rc or status
-	candidate = sole_conflict(lines, allowed)
+	candidate = sole_conflict(lines, protected)
 	if not candidate:
 		return rc or status
 	name, version = candidate
@@ -506,7 +503,7 @@ def upgrade(folder):
 		status, lines = check()
 		if not status:
 			return 0
-		if status != 1 or sole_conflict(lines, allowed) != candidate or not removable(name, version):
+		if status != 1 or sole_conflict(lines, protected) != candidate or not removable(name, version):
 			return status
 
 	print(f"Removing conflicting package {name}=={version} from {sys.executable}", flush=True)
