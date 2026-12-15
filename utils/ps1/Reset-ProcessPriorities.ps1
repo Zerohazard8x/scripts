@@ -6,13 +6,12 @@ $values = @(
     "PagePriority"
 )
 
-# Find all PerfOptions subkeys
 Get-ChildItem -Path $path -Recurse |
     Where-Object { $_.PSChildName -eq "PerfOptions" } |
     ForEach-Object {
         $key = $_
+        Write-Host $key.Name $key.GetValueNames()
 
-        # Remove only existing priority values
         foreach ($value in $values) {
             if ($key.GetValueNames() -contains $value) {
                 Remove-ItemProperty -LiteralPath $key.PSPath `
