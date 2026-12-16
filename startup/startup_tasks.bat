@@ -54,6 +54,7 @@ goto NOPYTHON
 @REM Elevated Python stage begins here; direct GOTO avoids replaying the initial prompt.
 :ADMIN_PYTHON_TASKS
 call :Status "Python maintenance"
+set "PY_DEP_RC=0"
 call :WaitForIdle
 if not defined PYEXE for /f "delims=" %%I in ('python -c "import sys;print(sys.executable)" 2^>nul') do set "PYEXE=%%I"
 if not exist "%PYEXE%" (
@@ -99,7 +100,11 @@ if exist "%PYEXE%" (
         "%PYEXE%" "%ProgramFiles%\vapoursynth\vsrepo\vsrepo.py" install havsfunc mvsfunc vsrife lsmas||pause
     )
 
-    call :UpgradeFrozenRequirements "%PYEXE%"||pause
+    call :UpgradeFrozenRequirements "%PYEXE%"
+    if errorlevel 1 (
+        set "PY_DEP_RC=!errorlevel!"
+        pause
+    )
 
     @REM @REM packages not dependencies of any other package
     @REM python -m pip install pipdeptree
@@ -121,14 +126,20 @@ if exist "%PY312EXE%" (
         "%PY312EXE%" -m pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128||pause
     )
 
-    call :UpgradeFrozenRequirements "%PY312EXE%"||pause
+    call :UpgradeFrozenRequirements "%PY312EXE%"
+    if errorlevel 1 (
+        set "PY_DEP_RC=!errorlevel!"
+        pause
+    )
 )
 
 :PYTHON_MAINTENANCE_DONE
-@REM Do not propagate a stale ERRORLEVEL from the last optional Python command.
-@REM Each command reports its own failure above, and reaching here means the stage itself completed.
-set "rc=0"
-if /I not "%STARTUP_ADMIN_STAGE%"=="python" goto NOPYTHON
+@REM Propagate dependency maintenance failures
+set "rc=%PY_DEP_RC%"
+if /I not "%STARTUP_ADMIN_STAGE%"=="python" (
+    if not "%rc%"=="0" echo Python dependency maintenance exited with code %rc%.
+    goto NOPYTHON
+)
 if not "%rc%"=="0" (
     echo A stage exited with non-zero code %rc%.
     pause
@@ -270,7 +281,7 @@ exit /b 0
 call :Status "Python dependency upgrades"
 setlocal DisableDelayedExpansion
 "%~1" -c "import sys,pathlib; exec(pathlib.Path(sys.argv[1]).read_bytes().split(b'\n# BEGIN PYTHON',1)[1])" "%~f0"
-exit /b %errorlevel%
+endlocal & exit /b %errorlevel%
 
 :Status
 title Now running: %~1
@@ -279,117 +290,202 @@ echo === Now running: %~1 ===
 exit /b 0
 # BEGIN PYTHON
 import json
-import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-def key(name):
-    return re.sub(r"[-_.]+", "-", name).lower()
+from pip._vendor.packaging.requirements import Requirement
+from pip._vendor.packaging.utils import canonicalize_name as key
+from pip._vendor.packaging.version import Version
 
-def pip(*args, capture=False):
-    return subprocess.run([sys.executable, "-m", "pip", *args],
-                                stdout=subprocess.PIPE if capture else None)
+# Keep resolution work bounded 
+BATCH_SIZE = 8
+PLAN_TIMEOUT = 120
 
-def data(*args):
-    result = pip(*args, capture=True)
+
+def pip(*args, capture=False, timeout=None):
+    return subprocess.run(
+        [sys.executable, "-m", "pip", *args],
+        stdout=subprocess.PIPE if capture else None,
+        timeout=timeout,
+    )
+
+
+def inventory():
+    result = pip("inspect", capture=True)
     result.check_returncode()
-    return json.loads(result.stdout)
+    return {key(item["metadata"]["name"]): item
+            for item in json.loads(result.stdout)["installed"]}
+
+
+def metadata(items):
+    return {name: item["metadata"] for name, item in items.items()}
+
 
 def check():
-    result = pip("check", capture=True)
-    output = result.stdout.decode(errors="replace")
-    print(output, end="", flush=True)
-    return result.returncode, output.splitlines()
+    return pip("check").returncode
 
-def removable(name, version):
-    inventory = data("inspect")["installed"]
-    matches = []
-    for item in inventory:
-        meta = item["metadata"]
-        if key(meta["name"]) == name:
-            matches.append(item)
-            continue
-        for spec in meta.get("requires_dist", []):
-            match = re.match(r"\s*([\w.-]+)", spec)
-            if not match:
-                return False
-            if key(match[1]) != name:
-                continue
-            # Ignore unselected optional extras and inactive platform markers.
-            # If marker parsing is unavailable, keep the package.
-            if ";" in spec:
-                try:
-                    from pip._vendor.packaging.requirements import Requirement
-                    marker = Requirement(spec).marker
-                    if marker and not marker.evaluate({"extra": ""}):
-                        continue
-                except Exception:
-                    return False
-            print("Keeping", name, "because", meta["name"], "declares", spec, flush=True)
-            return False
-    return (len(matches) == 1 and matches[0]["metadata"]["version"] == version
-            and matches[0].get("installer") == "pip" and "direct_url" not in matches[0])
 
-def sole_conflict(lines):
-    names = set()
-    for line in lines:
-        match = re.fullmatch(r"([\w.-]+) (\S+) has requirement .+, but you have .+\.", line)
-        if not match:
-            return None
-        names.add((key(match[1]), match[2]))
-    return next(iter(names)) if len(names) == 1 else None
+def active_requirements(metas):
+    parsed = {name: [Requirement(s) for s in meta.get("requires_dist", [])]
+                    for name, meta in metas.items()}
+    extras = {name: {""} for name in metas}
+    while True:
+        changed = False
+        active = {}
+        for name, requirements in parsed.items():
+            active[name] = []
+            for req in requirements:
+                if req.marker and not any(req.marker.evaluate({"extra": e})
+                                                for e in extras[name]):
+                    continue
+                active[name].append(req)
+                dep = extras.setdefault(key(req.name), {""})
+                new = {key(e) for e in req.extras} - dep
+                if new:
+                    dep.update(new)
+                    changed = True
+        if not changed:
+            return active
+
+
+def conflicts(metas):
+    problems = []
+    for owner, reqs in active_requirements(metas).items():
+        for req in reqs:
+            dep = metas.get(key(req.name))
+            if dep is None:
+                problems.append((owner, str(req), "missing"))
+            elif req.specifier and not req.specifier.contains(
+                    dep["version"], prereleases=True):
+                problems.append((owner, str(req), dep["version"]))
+    return set(problems)
+
+
+def requirement(name, version, exact=False):
+    return f"{name}{''}{'==' if exact else '>='}{version}"
+
+
+def write_lines(path, lines):
+    path.write_text("\n".join(sorted(set(lines))) + "\n", encoding="utf-8")
+
 
 def upgrade(folder):
-    items = data("list", "--format=json")
-    versions = {key(p["name"]): p["version"] for p in items
-                if "+" not in p["version"]}
-    if not versions:
-        return pip("check").returncode
-    req = folder / "upgrade.txt"
-    install = ("install", "--upgrade", "--upgrade-strategy", "eager", "-r", str(req))
-    def write(exclude=None):
-        req.write_text("".join(f"{n}>={v}\n" for n,v in versions.items() if n != exclude),
-                                encoding="ascii")
+    print(f"Checking dependency upgrades for {sys.executable}", flush=True)
+    # Do not automatically uninstall packages to repair an existing conflict.
+    initial = check()
+    if initial:
+        print("Existing dependency problems detected; automatic upgrades stopped.",
+                    flush=True)
+        return initial
 
-    write()
-    rc = pip(*install).returncode
-    status, lines = check()
-    if status != 1:
-        return rc or status
-    candidate = sole_conflict(lines)
-    if not candidate:
-        return rc or status
-    name, version = candidate
-    if versions.get(name) != version or not removable(name, version):
-        return rc or status
+    items = inventory()
+    targets = sorted(items.keys())
+    print(f"Checking {len(targets)} packages in groups of up to {BATCH_SIZE}.",
+                flush=True)
 
-    if rc:
-        # Keep the candidate installed until the remaining upgrade succeeds.
-        if len(versions) < 2:
-            return rc
-        write(name)
-        report = folder / "plan.json"
-        print("Testing upgrade without the explicit requirement for", name, flush=True)
-        if pip(*install, "--dry-run", "--report", str(report)).returncode:
-            return rc
-        plan = json.loads(report.read_bytes())["install"]
-        if any(key(p["metadata"]["name"]) == name for p in plan):
-            return rc
-        retry = pip(*install).returncode
-        if retry:
-            return retry
-        status, lines = check()
-        if not status:
+    reqfile = folder / "upgrade.txt"
+    constraints = folder / "constraints.txt"
+    report = folder / "plan.json"
+    apply_constraints = folder / "apply-constraints.txt"
+    skipped = []
+    updated = set()
+
+    def attempt(names):
+        nonlocal items
+        current = metadata(items)
+        names = [n for n in names if n in current]
+        if not names:
             return 0
-        if status != 1 or sole_conflict(lines) != candidate or not removable(name, version):
-            return status
 
-    print(f"Removing conflicting package {name}=={version} from {sys.executable}", flush=True)
-    result = pip("uninstall", "-y", name)
-    return result.returncode or pip("check").returncode
+        def retry(reason):
+            print(reason, flush=True)
+            if len(names) == 1:
+                skipped.append(names[0])
+                print("Deferred:", names[0], flush=True)
+                return 0
+            mid = len(names) // 2
+            return attempt(names[:mid]) or attempt(names[mid:])
 
-with TemporaryDirectory(prefix="startup-upgrade-") as tmp:
-    sys.exit(upgrade(Path(tmp)))
+        print("Checking:", ", ".join(names), flush=True)
+        write_lines(reqfile, (requirement(n, current[n]["version"])
+                                    for n in names))
+        # Keep requirements of applications in view
+        lines = []
+        for owner, reqs in active_requirements(current).items():
+            if owner in names:
+                continue
+            lines.extend(f"{r.name}{' @ ' + r.url if r.url else r.specifier}" for r in reqs)
+        write_lines(constraints, lines)
+
+        args = ("install", "--upgrade", "--upgrade-strategy", "only-if-needed",
+                "-r", str(reqfile))
+        report.unlink(missing_ok=True)
+        try:
+            rc = pip(*args, "-c", str(constraints), "--dry-run",
+                        "--report", str(report), timeout=PLAN_TIMEOUT).returncode
+        except subprocess.TimeoutExpired:
+            return retry(f"Resolution timed out after {PLAN_TIMEOUT} seconds.")
+        if rc:
+            return retry(f"Resolver could not plan this group (exit {rc}).")
+
+        plan = json.loads(report.read_bytes())["install"]
+        if not plan:
+            return 0
+        proposed = dict(current)
+        for item in plan:
+            meta = item["metadata"]
+            name = key(meta["name"])
+            if name in current and Version(meta["version"]) < Version(current[name]["version"]):
+                return retry(f"Plan would downgrade {name}.")
+            proposed[name] = meta
+        issues = conflicts(proposed) - conflicts(current)
+        if issues:
+            for owner, spec, found in sorted(issues):
+                print(f"Rejected plan: {owner} requires {spec}; found {found}",
+                            flush=True)
+            return retry("The proposed changes would introduce dependency conflicts.")
+
+        # Pin the entire checked plan before applying it; pip still resolves normally.
+        write_lines(apply_constraints, (requirement(n, m["version"], exact=True)
+                                        for n, m in proposed.items()))
+        rc = pip(*args, "-c", str(constraints), "-c", str(apply_constraints)).returncode
+        status = check()
+        if rc or status:
+            print("Installation or dependency verification failed; stopping upgrades.",
+                        flush=True)
+            return rc or status
+
+        items = inventory()
+        after = metadata(items)
+        for name, meta in proposed.items():
+            if name not in after or after[name]["version"] != meta["version"]:
+                print(f"Installed version differs from the checked plan: {name}",
+                            flush=True)
+                return 1
+        if conflicts(after) - conflicts(current):
+            print("New dependency issues detected after installation; stopping.",
+                        flush=True)
+            return 1
+        updated.update(n for n, m in after.items()
+                                if n not in current or m["version"] != current[n]["version"])
+        return 0
+
+    for start in range(0, len(targets), BATCH_SIZE):
+        rc = attempt(targets[start:start + BATCH_SIZE])
+        if rc:
+            return rc
+
+    print(f"Upgrade summary: {len(updated)} packages changed; "
+                f"{len(skipped)} packages deferred.",
+                flush=True)
+    if skipped:
+        print("Deferred packages (could not safely resolve): "
+                    + ", ".join(sorted(set(skipped))), flush=True)
+    return check()
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory(prefix="startup-upgrade-") as tmp:
+        sys.exit(upgrade(Path(tmp)))
