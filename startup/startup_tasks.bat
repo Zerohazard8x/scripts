@@ -306,7 +306,7 @@ PLAN_TIMEOUT = 120
 
 def pip(*args, capture=False, timeout=None):
     return subprocess.run(
-        [sys.executable, "-m", "pip", *args],
+        [sys.executable, "-Xutf8", "-m", "pip", *args],
         stdout=subprocess.PIPE if capture else None,
         timeout=timeout,
     )
