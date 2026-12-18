@@ -43,95 +43,43 @@ DELAY_SECONDS=1.5
 # SETUP DOWNLOADER
 # ---------------------------------------------------------------------------
 
-log() {
-    printf '%s\n' "$*"
-}
-
 warn() {
     printf 'WARN: %s\n' "$*" >&2
 }
 
-require_cmd() {
-    local cmd="$1"
-    if ! command -v "$cmd" >/dev/null 2>&1; then
-        printf 'Required command not found: %s\n' "$cmd" >&2
-        exit 127
-    fi
-}
-
-optional_cmd() {
-    command -v "$1" >/dev/null 2>&1
-}
-
 # curl is required, while jq is optional because get_top_url has a fallback.
-require_cmd curl
+command -v curl >/dev/null 2>&1 || { echo "Required command not found: curl" >&2; exit 127; }
 
 # ---------------------------------------------------------------------------
 # DOWNLOAD HELPERS
 # ---------------------------------------------------------------------------
-#
+
 is_bad_url() {
-    local url="$1"
-
-    if [ -z "$url" ]; then
-        return 0
-    fi
-
-    case "$url" in
-        http://*|https://*) ;;
-        *) return 0 ;;
-    esac
-
     # Raw whitespace almost always means a broken pasted URL.
-    if printf '%s' "$url" | grep -q '[[:space:]]'; then
-        return 0
-    fi
-
-    return 1
+    ! [[ "$1" =~ ^https?://[^[:space:]]*$ ]]
 }
 
 DL() {
-    local url="$1"
-    local out="$2"
-    local dir base
-    dir=$(dirname "$out")
-    base=$(basename "$out")
+    local url="$1" out="$2"
 
     if is_bad_url "$url"; then
         warn "invalid or empty URL for $out: [$url]"
         return 1
     fi
 
-    mkdir -p "$dir"
-
-    log "Downloading: $out"
-    log "  from: $url"
+    mkdir -p "${out%/*}"
+    echo "Downloading: $out"
+    echo "  from: $url"
 
     # aria2c is used when it is installed, and curl takes over if it fails.
-    if optional_cmd aria2c; then
-        aria2c \
-            --allow-overwrite=true \
-            --auto-file-renaming=false \
-            --dir="$dir" \
-            --out="$base" \
-            --user-agent="Mozilla/5.0" \
-            -R -x16 -s32 \
-            "$url" && return 0
-
+    if command -v aria2c >/dev/null 2>&1; then
+        aria2c --allow-overwrite=true --auto-file-renaming=false --dir="${out%/*}" \
+            --out="${out##*/}" --user-agent="Mozilla/5.0" -R -x16 -s32 "$url" && return 0
         warn "aria2c failed for $out; falling back to curl"
     fi
 
-    if curl \
-        -fL \
-        --retry 3 \
-        --retry-delay 3 \
-        --connect-timeout 30 \
-        --remote-time \
-        -A "Mozilla/5.0" \
-        "$url" \
-        -o "$out"; then
-        return 0
-    fi
+    curl -fL --retry 3 --retry-delay 3 --connect-timeout 30 --remote-time \
+        -A "Mozilla/5.0" "$url" -o "$out" && return 0
 
     warn "download failed: $out <- $url"
     return 1
@@ -147,43 +95,19 @@ get_top_url() {
     # nothing when the search has no results.
     # ---------------------------------------------------------------------------
 
-    local query="$1" json
-    local timerange="${2:-}"
-    local service="${3:-}"
+    local query="$1" json service="${3:-}" days=1d period=daily q=""
+    if [ "${2:-}" = week ]; then days=7d; period=weekly; fi
+    [ -n "$query" ] && q="q=${query// /+}&"
 
-    if [ "$timerange" = "week" ]; then
-        if [ -z "$query" ]; then
-            if [ "$service" = "unsplash" ]; then
-                printf '%s\n' "https://source.unsplash.com/featured/3840x1080/weekly"; return 0
-            else
-                local api_url="https://wallhaven.cc/api/v1/search?sorting=toplist&topRange=7d&atleast=3840x1080"
-            fi
-        else
-            if [ "$service" = "unsplash" ]; then
-                printf '%s\n' "https://source.unsplash.com/featured/3840x1080/weekly?${query// /+}"; return 0
-            else
-                local api_url="https://wallhaven.cc/api/v1/search?q=${query// /+}&sorting=toplist&topRange=7d&atleast=3840x1080"
-            fi
-        fi
-    else
-        if [ -z "$query" ]; then
-            if [ "$service" = "unsplash" ]; then
-                printf '%s\n' "https://source.unsplash.com/featured/3840x1080/daily"; return 0
-            else
-                local api_url="https://wallhaven.cc/api/v1/search?sorting=toplist&topRange=1d&atleast=3840x1080"
-            fi
-        else
-            if [ "$service" = "unsplash" ]; then
-                printf '%s\n' "https://source.unsplash.com/featured/3840x1080/daily?${query// /+}"; return 0
-            else
-                local api_url="https://wallhaven.cc/api/v1/search?q=${query// /+}&sorting=toplist&topRange=1d&atleast=3840x1080"
-            fi
-        fi
+    # Unsplash has no toplist, so its random featured image is requested for the period.
+    if [ "$service" = unsplash ]; then
+        printf '%s\n' "https://source.unsplash.com/featured/3840x1080/$period${query:+?${query// /+}}"
+        return 0
     fi
     
     # -f fails on HTTP errors, -sS hides progress but keeps errors,
     # and -L follows redirects.
-    json="$(curl -fsSL "$api_url")" || return 1
+    json="$(curl -fsSL "https://wallhaven.cc/api/v1/search?${q}sorting=toplist&topRange=$days&atleast=3840x1080")" || return 1
 
     if command -v jq >/dev/null 2>&1; then
         # jq reads data[0].path; "// empty" prints nothing instead of "null".
@@ -199,18 +123,16 @@ get_top_url() {
     fi
 }
 
-
 update_category() {
     # ---------------------------------------------------------------------------
     # Downloads the top wallpaper for CATEGORY as <category>.<ext>
     # unless the saved file already holds that wallpaper
     # ---------------------------------------------------------------------------
 
-    local name="$1" timerange="${2:-}" img_url ext target state_file tmp
-    local query="$name"
+    local name="$1" timerange="${2:-}" query="$1" img_url ext target state_file tmp
 
     # The "all" category has no search term, so it takes the plain top list.
-    [ "$name" = "all" ] && query=""
+    [ "$name" = all ] && query=""
 
     # File names use "-" instead of spaces, for example "night-sky.jpg".
     # Week wallpapers get a "-week" suffix, for example "night-week.jpg".
@@ -219,14 +141,8 @@ update_category() {
     # Hidden file that remembers the URL of this category's saved wallpaper.
     state_file="$DEST_DIR/.$file_base.url"
 
-    img_url="$(get_top_url "$query" "$timerange")" || {
-        warn "[$file_base] The API request failed."
-        return 1
-    }
-    if [ -z "$img_url" ]; then
-        warn "[$file_base] No wallpaper was found."
-        return 1
-    fi
+    img_url="$(get_top_url "$query" "$timerange")" || { warn "[$file_base] The API request failed."; return 1; }
+    [ -n "$img_url" ] || { warn "[$file_base] No wallpaper was found."; return 1; }
 
     # Keep the original extension so the file is named <category>.<ext>.
     ext="${img_url##*.}"
@@ -234,8 +150,7 @@ update_category() {
 
     # The wallpaper is unchanged when the saved file still exists and the
     # stored URL equals the URL that the API returned now.
-    if [ -f "$target" ] && [ -f "$state_file" ] \
-                && [ "$(cat "$state_file")" = "$img_url" ]; then
+    if [ -f "$target" ] && [ "$(cat "$state_file" 2>/dev/null)" = "$img_url" ]; then
         echo "[$file_base] Unchanged, kept $target"
         return 0
     fi
@@ -246,10 +161,7 @@ update_category() {
     rm -f "$tmp" "$tmp.aria2"
 
     # DL validates the URL, tries aria2c if present, and falls back to curl.
-    if ! DL "$img_url" "$tmp" || [ ! -s "$tmp" ]; then
-        rm -f "$tmp" "$tmp.aria2"
-        return 1
-    fi
+    DL "$img_url" "$tmp" && [ -s "$tmp" ] || { rm -f "$tmp" "$tmp.aria2"; return 1; }
 
     # Remove this category's older files, because the new wallpaper may have
     # another extension (for example space.png replacing space.jpg). The
@@ -265,13 +177,13 @@ update_category() {
 
 # loop over all categories
 failed=()
-for i in "${!CATEGORIES[@]}"; do
-    # Wait before every request except the first, for the rate limit.
-    [ "$i" -gt 0 ] && sleep "$DELAY_SECONDS"
-    update_category "${CATEGORIES[$i]}" || failed+=("${CATEGORIES[$i]}")
+for c in "${CATEGORIES[@]}"; do
+    # Wait before every request, for the rate limit.
+    sleep "$DELAY_SECONDS"
+    update_category "$c" || failed+=("$c")
     # Wait again before the week request, so the two requests stay under the limit.
     sleep "$DELAY_SECONDS"
-    update_category "${CATEGORIES[$i]}" "week" || failed+=("${CATEGORIES[$i]}-week")
+    update_category "$c" week || failed+=("$c-week")
 done
 
 # Print a summary, and exit with an error code if any category failed
