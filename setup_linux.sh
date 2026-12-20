@@ -159,7 +159,7 @@ refresh_system_packages() {
 }
 
 install_core_packages() {
-	local -a packages=(curl firefox ffmpeg git jq mpv nomacs peazip powershell phantomjs vlc)
+	local -a packages=(curl firefox ffmpeg git jq mpv nomacs peazip powershell deno vlc)
 	local -a available=()
 	local package results
 	case $manager in
